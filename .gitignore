@@ -1,0 +1,8 @@
+# Data artifacts are never committed (GitHub 100MB limit) — see README.
+# data/* + negation keeps the fetch script tracked while ignoring everything else.
+data/*
+!data/get_data.py
+
+.venv/
+__pycache__/
+*.py[cod]
