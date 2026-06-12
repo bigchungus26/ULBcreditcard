@@ -234,6 +234,11 @@ class TestIngest:
         assert ingest.parse_counterparty("PAY BY CARD - CAFE YOUNES") == "CAFE YOUNES"
         assert ingest.parse_counterparty("SCAN TO PAY: SPINNEYS DBAYEH") == "SPINNEYS DBAYEH"
         assert ingest.parse_counterparty("  SALARY  ") == "SALARY"
+        # telecom top-ups also end in the beneficiary phone number
+        assert ingest.parse_counterparty("ALFA ALFA $10-+96170315068") == "96170315068"
+        # 8-digit card processor refs are NOT phones
+        assert (ingest.parse_counterparty("PAY BY CARD LINKEDINPREA*28941333")
+                == "LINKEDINPREA*28941333")
 
     def test_pseudonymizer_emits_stable_letter_tokens(self):
         from src.pseudonymize import _token, pseudonymize_description

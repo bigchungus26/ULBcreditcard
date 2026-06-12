@@ -53,6 +53,7 @@ src/detector.py       IsolationForest (contamination='auto', random_state=42)
         v
 src/runner.py         rules-only scan -> data/flags.csv + per-rule stats
 src/eval.py           70/30 stratified eval: rules vs forest vs combined
+src/case_study.py     qualitative run over a real bank statement
 ```
 
 ## Results (500k dev sample)
@@ -83,6 +84,44 @@ model fitting, baseline fitting and threshold tuning touch only the train
 split; labels are used solely for threshold selection (train) and
 reporting (test).
 
+## Real-world case study: a Whish wallet statement
+
+`python -m src.case_study` runs the full pipeline over a 506-transaction,
+five-month single-account wallet statement (162 counterparties across
+wallet-to-wallet transfers, card payments, QR payments, ATM, telecom
+top-ups). The raw statement never leaves the local machine (gitignored);
+the committed demo input `data/whish_sample_pseudo.csv` is a pseudonymized
+copy — stable letter-only SHA1 counterparty tokens, amounts jittered +/-5%,
+ledger re-derived and verified non-negative, no digit sequence survives in
+any description (`python -m src.pseudonymize`, hard-verified).
+
+Three of the four PaySim-dormant rules wake up on real data (real-statement
+counts; the demo reproduces them within jitter — two borderline >=95%
+drains fall just under after amount jitter):
+
+| rule           | flags | what it found |
+|----------------|-------|---------------|
+| round_trip     | 20    | merchant refunds and card auth-checks (a 0.01 validation charge out-and-back, retried QR payments) plus genuine same-day P2P ping-pongs: 1,000 out / 1,000 back, 700 out / 699 back |
+| dormancy_break | 9     | the strongest reviewer signal — e.g. a 1,111.00 ATM cash-out after 50 days without ATM use, 11x the account's 90th-percentile payment |
+| drain          | 8     | wallet users routinely spend to zero, so lone drains are benign; the interesting ones co-fire with other rules |
+| velocity       | 5     | same-day bursts of 4+ payments to one counterparty (P2P splits, API usage billing) |
+| structuring    | 0     | correctly silent: a USD retail wallet never approaches the 10k/50k/100k/200k bands |
+| cap_hit        | 0     | no system-cap amounts in a retail wallet |
+
+The account-level baseline scope activated automatically (506 txns of
+history >= 20), so dormancy percentiles are personal to this account — the
+PaySim runs used population baselines because no account there has history.
+
+The standout pattern is rule *stacking*: one pair of transactions drained
+98% of the wallet toward a counterparty unpaid for 28 days, and the money
+came back the same day, 1.00 short — drain + dormancy_break + round_trip
+on a single pair. On a fraud desk that is a wash-pattern review; here it
+reads as a mis-send refunded minus a fee. The one-line rationales are what
+let a reviewer reach that judgement in seconds. The IsolationForest's #1,
+with no rule fired, was the largest top-up the account ever received
+(2,500.00, immediately preceding a travel week of foreign-merchant
+spending) — the unsupervised layer catching what no rule describes.
+
 ## Dataset limitations (PaySim)
 
 - **Fraud only occurs in TRANSFER and CASH_OUT** (0.13% of rows), simulated
@@ -110,6 +149,20 @@ reporting (test).
   account), so amount z-scores use population-by-type baselines; the code
   switches to account-level baselines automatically once an account has
   >= 20 transactions of history (e.g. bank statements).
+
+And what the real statement taught us (limitations in the other direction):
+
+- **Structuring thresholds are absolute amounts.** A USD retail wallet never
+  approaches 10k/50k/100k/200k, and an LBP-denominated statement would need
+  thresholds ~90,000x higher — the bands are per-currency, per-scale
+  configuration, not constants.
+- **round_trip cannot tell refunds from wash transfers on card rails.**
+  Same-merchant reversals (auth checks, retried QR payments) dominate its
+  flags; deployments should split same-merchant card reversals into a
+  lower-severity class and reserve 'high' for P2P round trips.
+- **drain is normal behaviour on prepaid wallets** — people spend to zero.
+  It earns its keep only as a corroborating signal (as on PaySim), ideally
+  when stacking with dormancy_break or round_trip on the same transaction.
 
 ## Data
 

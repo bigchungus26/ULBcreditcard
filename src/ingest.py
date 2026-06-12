@@ -120,9 +120,11 @@ def from_paysim(df: pd.DataFrame) -> pd.DataFrame:
     return out[CANONICAL_COLUMNS]
 
 
-#: trailing phone-like token: optional +/00 prefix, then 8-15 digits at the
-#: end of the description (wallet P2P rows end in the counterparty's number).
-_TRAILING_PHONE = re.compile(r"(?:\+|00)?(\d{8,15})\s*$")
+#: trailing phone-like token: optional +/00 prefix, then 10-15 digits at the
+#: end of the description (wallet P2P and telecom top-up rows end in the
+#: counterparty's number). Minimum 10 digits so card processor refs like
+#: "LINKEDINPREA*28941333" (8 digits) are not mistaken for phones.
+_TRAILING_PHONE = re.compile(r"(?:\+|00)?(\d{10,15})\s*$")
 #: channel keywords that may prefix a merchant description.
 _CHANNEL_PREFIXES = ("PAY BY CARD", "SCAN TO PAY", "W2W")
 
