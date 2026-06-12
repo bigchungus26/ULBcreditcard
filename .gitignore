@@ -1,7 +1,12 @@
 # Data artifacts are never committed (GitHub 100MB limit) — see README.
-# data/* + negation keeps the fetch script tracked while ignoring everything else.
+# data/* + negations keep the fetch script and the pseudonymized demo input
+# tracked while ignoring everything else. data/whish_statement.csv is a real
+# bank statement and must NEVER be committed (already covered by data/*;
+# listed explicitly for emphasis).
 data/*
+data/whish_statement.csv
 !data/get_data.py
+!data/whish_sample_pseudo.csv
 
 .venv/
 __pycache__/

@@ -1,5 +1,7 @@
 """Per-rule crafted positives (must fire) and controls (must stay silent),
 plus small sanity checks for the ingest normalization."""
+import re
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -223,6 +225,27 @@ class TestIngest:
         merchant = canon[canon["account"] == "M99"].iloc[0]
         assert np.isnan(merchant["balance_after"])
         assert np.isnan(merchant["balance_before"])
+
+    def test_counterparty_parsing_from_descriptions(self):
+        # wallet-to-wallet rows normalize to the phone number, with or
+        # without a name; channel-prefixed rows keep the merchant string
+        assert ingest.parse_counterparty("SLEIMAN SALLOUM - 96170230393") == "96170230393"
+        assert ingest.parse_counterparty("+96179106076") == "96179106076"
+        assert ingest.parse_counterparty("PAY BY CARD - CAFE YOUNES") == "CAFE YOUNES"
+        assert ingest.parse_counterparty("SCAN TO PAY: SPINNEYS DBAYEH") == "SPINNEYS DBAYEH"
+        assert ingest.parse_counterparty("  SALARY  ") == "SALARY"
+
+    def test_pseudonymizer_emits_stable_letter_tokens(self):
+        from src.pseudonymize import _token, pseudonymize_description
+
+        assert _token("96170230393") == _token("96170230393")
+        assert _token("96170230393").isalpha()
+        masked = pseudonymize_description("SLEIMAN SALLOUM - 96170230393")
+        assert masked.startswith("W2W CP-")
+        # no digit sequences (the lone '2' in the W2W channel keyword is fine)
+        assert not re.search(r"\d{2,}", masked)
+        # same phone, different spelling -> same pseudonym
+        assert masked == pseudonymize_description("S. SALLOUM - 96170230393")
 
     def test_bank_csv_detection_and_normalization(self, tmp_path):
         csv = tmp_path / "stmt.csv"

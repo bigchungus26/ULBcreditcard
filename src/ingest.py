@@ -31,6 +31,7 @@ data in PaySim: their balances are emitted as NaN. Rows are never dropped.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Optional, Union
 
@@ -119,6 +120,34 @@ def from_paysim(df: pd.DataFrame) -> pd.DataFrame:
     return out[CANONICAL_COLUMNS]
 
 
+#: trailing phone-like token: optional +/00 prefix, then 8-15 digits at the
+#: end of the description (wallet P2P rows end in the counterparty's number).
+_TRAILING_PHONE = re.compile(r"(?:\+|00)?(\d{8,15})\s*$")
+#: channel keywords that may prefix a merchant description.
+_CHANNEL_PREFIXES = ("PAY BY CARD", "SCAN TO PAY", "W2W")
+
+
+def parse_counterparty(description: str) -> str:
+    """Stable counterparty identity from a bank-statement description.
+
+    Wallet-to-wallet rows carry a phone number, either with a name
+    ("SLEIMAN SALLOUM - 96170230393") or bare ("+96179106076") — both
+    normalize to the digits of the number, so the same person matches
+    across spellings. Card/QR rows ("PAY BY CARD - SHOP") identify the
+    counterparty by the merchant string after the channel keyword.
+    """
+    text = " ".join(str(description).split())
+    match = _TRAILING_PHONE.search(text)
+    if match:
+        return match.group(1)
+    upper = text.upper()
+    for channel in _CHANNEL_PREFIXES:
+        if upper.startswith(channel):
+            merchant = text[len(channel):].lstrip(" -:/")
+            return merchant if merchant else text
+    return text
+
+
 def _numeric(series: pd.Series) -> pd.Series:
     """Parse a possibly currency-formatted statement column to float."""
     if series.dtype == object or pd.api.types.is_string_dtype(series):
@@ -145,7 +174,7 @@ def from_bank_csv(df: pd.DataFrame, account: str = "statement") -> pd.DataFrame:
         "ts": pd.to_datetime(df[cols["date"]]).to_numpy(),
         "amount": np.where(is_debit, debit, credit),
         "direction": np.where(is_debit, "debit", "credit"),
-        "counterparty": df[cols["description"]].astype(str).str.strip().to_numpy(),
+        "counterparty": df[cols["description"]].astype(str).map(parse_counterparty).to_numpy(),
         "balance_after": balance,
         # The statement balance is post-transaction; undoing the transaction
         # recovers the prior balance.

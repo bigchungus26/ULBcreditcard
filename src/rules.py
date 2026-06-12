@@ -4,6 +4,11 @@ A *window* is the chronologically sorted sequence of canonical transactions
 (``Txn``) for a single account, as produced by ``iter_windows``. Each rule is
 a pure function ``window -> Optional[Flag]``: it scans the window and returns
 a ``Flag`` for the first transaction that triggers the rule, or ``None``.
+Every rule also has an ``iter_<rule>`` generator variant that yields *every*
+occurrence in the window — the per-account windows of PaySim rarely contain
+more than one, but a months-long single-account bank statement is one big
+window and needs them (see ``iter_all_flags``).
+
 Rationales are one-line plain-English explanations carrying the actual
 numbers involved.
 
@@ -72,10 +77,14 @@ VELOCITY_MAX_TO_SAME = 3
 VELOCITY_WINDOW_STEPS = 10.0
 
 
-def velocity(window: Window) -> Optional[Flag]:
-    """More than 3 outgoing transactions to one counterparty within 10 steps."""
+def iter_velocity(window: Window) -> Iterator[Flag]:
+    """Every burst of >3 outgoing txns to one counterparty within 10 steps.
+
+    After a burst fires, that counterparty's tally resets so one sustained
+    burst yields one flag instead of one per extra transaction.
+    """
     if len(window) <= VELOCITY_MAX_TO_SAME:
-        return None
+        return
     recent: dict[str, list[Txn]] = {}
     for t in window:
         if not (t.is_origin and t.direction == "debit"):
@@ -86,7 +95,7 @@ def velocity(window: Window) -> Optional[Flag]:
             burst.pop(0)
         if len(burst) > VELOCITY_MAX_TO_SAME:
             span = _hours(burst[0].ts, t.ts)
-            return Flag(
+            yield Flag(
                 "velocity",
                 "medium",
                 f"{len(burst)} transactions to {t.counterparty} within "
@@ -94,7 +103,12 @@ def velocity(window: Window) -> Optional[Flag]:
                 f"{VELOCITY_MAX_TO_SAME} within {VELOCITY_WINDOW_STEPS:.0f} steps)",
                 t.txn_id,
             )
-    return None
+            burst.clear()
+
+
+def velocity(window: Window) -> Optional[Flag]:
+    """More than 3 outgoing transactions to one counterparty within 10 steps."""
+    return next(iter_velocity(window), None)
 
 
 # --------------------------------------------------------------------------
@@ -104,14 +118,8 @@ DRAIN_FRACTION = 0.95
 DRAIN_TYPES = {"TRANSFER", "CASH_OUT"}
 
 
-def drain(window: Window) -> Optional[Flag]:
-    """A TRANSFER or CASH_OUT that empties >=95% of the originator's balance.
-
-    Mirrors PaySim's actual fraud pattern (account takeover, then drain):
-    oldbalanceOrg > 0 and newbalanceOrig ~ 0. Rows without balance data
-    (e.g. merchants, untracked accounts) can never trigger it. For sources
-    with no transaction types (bank statements) every debit is eligible.
-    """
+def iter_drain(window: Window) -> Iterator[Flag]:
+    """Every transaction that empties >=95% of the originator's balance."""
     for t in window:
         if not (t.is_origin and t.direction == "debit"):
             continue
@@ -129,7 +137,7 @@ def drain(window: Window) -> Optional[Flag]:
         drained = (t.balance_before - t.balance_after) / t.balance_before
         if drained >= DRAIN_FRACTION:
             label = t.txn_type or "Debit"
-            return Flag(
+            yield Flag(
                 "drain",
                 # 0.7% precision on the PaySim dev sample: a strong recall
                 # signal but far too noisy to auto-flag on its own, so it
@@ -140,7 +148,17 @@ def drain(window: Window) -> Optional[Flag]:
                 f"{t.balance_after:,.2f})",
                 t.txn_id,
             )
-    return None
+
+
+def drain(window: Window) -> Optional[Flag]:
+    """A TRANSFER or CASH_OUT that empties >=95% of the originator's balance.
+
+    Mirrors PaySim's actual fraud pattern (account takeover, then drain):
+    oldbalanceOrg > 0 and newbalanceOrig ~ 0. Rows without balance data
+    (e.g. merchants, untracked accounts) can never trigger it. For sources
+    with no transaction types (bank statements) every debit is eligible.
+    """
+    return next(iter_drain(window), None)
 
 
 # --------------------------------------------------------------------------
@@ -160,11 +178,14 @@ def _just_under(amount: float) -> Optional[float]:
     return None
 
 
-def structuring(window: Window) -> Optional[Flag]:
-    """3+ same-direction amounts each within 5% under one round threshold
-    (10k/50k/100k/200k) inside 168 steps (7 days)."""
+def iter_structuring(window: Window) -> Iterator[Flag]:
+    """Every cluster of 3+ just-under-threshold amounts within 168 steps.
+
+    A cluster resets once it fires, so a long run of near-threshold amounts
+    yields one flag per 3 rather than one per transaction.
+    """
     if len(window) < STRUCTURING_MIN_COUNT:
-        return None
+        return
     recent: dict[tuple[str, float], list[Txn]] = {}
     for t in window:
         if not t.is_origin:
@@ -179,14 +200,20 @@ def structuring(window: Window) -> Optional[Flag]:
         if len(cluster) >= STRUCTURING_MIN_COUNT:
             span = _hours(cluster[0].ts, t.ts)
             amounts = ", ".join(f"{x.amount:,.2f}" for x in cluster)
-            return Flag(
+            yield Flag(
                 "structuring",
                 "high",
                 f"{len(cluster)} {t.direction}s of {amounts} all within 5% "
                 f"under {threshold:,.0f} inside {span:.0f} steps",
                 t.txn_id,
             )
-    return None
+            cluster.clear()
+
+
+def structuring(window: Window) -> Optional[Flag]:
+    """3+ same-direction amounts each within 5% under one round threshold
+    (10k/50k/100k/200k) inside 168 steps (7 days)."""
+    return next(iter_structuring(window), None)
 
 
 # --------------------------------------------------------------------------
@@ -195,6 +222,34 @@ def structuring(window: Window) -> Optional[Flag]:
 DORMANCY_GAP_STEPS = 360.0
 DORMANCY_PERCENTILE = 90
 DORMANCY_MIN_HISTORY = 5
+
+
+def iter_dormancy_break(window: Window) -> Iterator[Flag]:
+    """Every large payment that revives a 360+ step dormant counterparty."""
+    if len(window) <= DORMANCY_MIN_HISTORY:
+        return
+    last_paid: dict[str, pd.Timestamp] = {}
+    outflows: list[float] = []
+    for t in window:
+        if not (t.is_origin and t.direction == "debit"):
+            continue
+        previous = last_paid.get(t.counterparty)
+        if previous is not None and len(outflows) >= DORMANCY_MIN_HISTORY:
+            gap = _hours(previous, t.ts)
+            if gap >= DORMANCY_GAP_STEPS:
+                p90 = float(np.percentile(outflows, DORMANCY_PERCENTILE))
+                if t.amount > p90:
+                    yield Flag(
+                        "dormancy_break",
+                        "medium",
+                        f"Sent {t.amount:,.2f} to {t.counterparty} after "
+                        f"{gap:.0f} steps without paying them; amount exceeds "
+                        f"the account's 90th-percentile outgoing payment "
+                        f"({p90:,.2f})",
+                        t.txn_id,
+                    )
+        last_paid[t.counterparty] = t.ts
+        outflows.append(t.amount)
 
 
 def dormancy_break(window: Window) -> Optional[Flag]:
@@ -207,31 +262,7 @@ def dormancy_break(window: Window) -> Optional[Flag]:
     prior outgoing amounts. At least DORMANCY_MIN_HISTORY prior outgoing
     payments are required for the percentile to mean anything.
     """
-    if len(window) <= DORMANCY_MIN_HISTORY:
-        return None
-    last_paid: dict[str, pd.Timestamp] = {}
-    outflows: list[float] = []
-    for t in window:
-        if not (t.is_origin and t.direction == "debit"):
-            continue
-        previous = last_paid.get(t.counterparty)
-        if previous is not None and len(outflows) >= DORMANCY_MIN_HISTORY:
-            gap = _hours(previous, t.ts)
-            if gap >= DORMANCY_GAP_STEPS:
-                p90 = float(np.percentile(outflows, DORMANCY_PERCENTILE))
-                if t.amount > p90:
-                    return Flag(
-                        "dormancy_break",
-                        "medium",
-                        f"Sent {t.amount:,.2f} to {t.counterparty} after "
-                        f"{gap:.0f} steps without paying them; amount exceeds "
-                        f"the account's 90th-percentile outgoing payment "
-                        f"({p90:,.2f})",
-                        t.txn_id,
-                    )
-        last_paid[t.counterparty] = t.ts
-        outflows.append(t.amount)
-    return None
+    return next(iter_dormancy_break(window), None)
 
 
 # --------------------------------------------------------------------------
@@ -241,13 +272,14 @@ ROUND_TRIP_WINDOW_STEPS = 48.0
 ROUND_TRIP_TOLERANCE = 0.10
 
 
-def round_trip(window: Window) -> Optional[Flag]:
-    """Money sent to a counterparty comes back within 48 steps at +/-10%.
+def iter_round_trip(window: Window) -> Iterator[Flag]:
+    """Every inbound transaction that returns a recent outbound amount.
 
-    Flags the returning (inbound) transaction.
+    Each outbound leg is consumed by the first return that matches it, so a
+    pair yields exactly one flag.
     """
     if len(window) < 2:
-        return None
+        return
     sent: dict[str, list[Txn]] = {}
     for t in window:
         if t.is_origin and t.direction == "debit":
@@ -258,12 +290,12 @@ def round_trip(window: Window) -> Optional[Flag]:
                 continue
             while outbound and _hours(outbound[0].ts, t.ts) > ROUND_TRIP_WINDOW_STEPS:
                 outbound.pop(0)
-            for out in outbound:
+            for i, out in enumerate(outbound):
                 if out.amount > 0 and abs(t.amount - out.amount) <= (
                     ROUND_TRIP_TOLERANCE * out.amount
                 ):
                     gap = _hours(out.ts, t.ts)
-                    return Flag(
+                    yield Flag(
                         "round_trip",
                         "high",
                         f"{out.amount:,.2f} sent to {t.counterparty} came back "
@@ -271,13 +303,41 @@ def round_trip(window: Window) -> Optional[Flag]:
                         f"(within +/-10%)",
                         t.txn_id,
                     )
-    return None
+                    del outbound[i]
+                    break
+
+
+def round_trip(window: Window) -> Optional[Flag]:
+    """Money sent to a counterparty comes back within 48 steps at +/-10%.
+
+    Flags the returning (inbound) transaction.
+    """
+    return next(iter_round_trip(window), None)
 
 
 # --------------------------------------------------------------------------
 # 6. cap_hit — amount exactly at a system transfer cap
 # --------------------------------------------------------------------------
 TRANSFER_CAPS = (10_000_000.0,)
+
+
+def iter_cap_hit(
+    window: Window, caps: Sequence[float] = TRANSFER_CAPS
+) -> Iterator[Flag]:
+    """Every outgoing amount sitting exactly on a system transfer cap."""
+    for t in window:
+        if not (t.is_origin and t.direction == "debit"):
+            continue
+        for cap in caps:
+            if t.amount == cap:
+                yield Flag(
+                    "cap_hit",
+                    "high",
+                    f"Amount {t.amount:,.2f} is exactly at the system "
+                    f"transfer limit of {cap:,.2f}",
+                    t.txn_id,
+                )
+                break
 
 
 def cap_hit(
@@ -293,32 +353,34 @@ def cap_hit(
     recovering the cap-blocked drains. The cap list is configurable per
     deployment.
     """
-    for t in window:
-        if not (t.is_origin and t.direction == "debit"):
-            continue
-        for cap in caps:
-            if t.amount == cap:
-                return Flag(
-                    "cap_hit",
-                    "high",
-                    f"Amount {t.amount:,.2f} is exactly at the system "
-                    f"transfer limit of {cap:,.2f}",
-                    t.txn_id,
-                )
-    return None
+    return next(iter_cap_hit(window, caps), None)
 
 
 ALL_RULES = (velocity, drain, structuring, dormancy_break, round_trip, cap_hit)
+ITER_RULES = (
+    iter_velocity,
+    iter_drain,
+    iter_structuring,
+    iter_dormancy_break,
+    iter_round_trip,
+    iter_cap_hit,
+)
 
 
 def apply_rules(window: Window, rules: Sequence = ALL_RULES) -> list[Flag]:
-    """Run every rule over one window; collect the flags that fired."""
+    """Run every rule over one window; collect the first flag of each."""
     flags = []
     for rule in rules:
         flag = rule(window)
         if flag is not None:
             flags.append(flag)
     return flags
+
+
+def iter_all_flags(window: Window) -> Iterator[Flag]:
+    """Every occurrence of every rule in one window (case-study mode)."""
+    for rule_iter in ITER_RULES:
+        yield from rule_iter(window)
 
 
 def iter_windows(canonical: pd.DataFrame) -> Iterator[tuple[str, list[Txn]]]:
