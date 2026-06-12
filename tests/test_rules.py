@@ -8,6 +8,7 @@ from src import ingest
 from src.rules import (
     ALL_RULES,
     Txn,
+    cap_hit,
     dormancy_break,
     drain,
     round_trip,
@@ -74,7 +75,8 @@ class TestDrain:
         flag = drain(window)
         assert flag is not None
         assert flag.rule_name == "drain"
-        assert flag.severity == "high"
+        # corroborating signal, not an auto-flag (0.7% precision on PaySim)
+        assert flag.severity == "medium"
         assert flag.txn_id == 7
         assert "97%" in flag.rationale
         assert "10,000.00" in flag.rationale
@@ -169,6 +171,27 @@ class TestRoundTrip:
             txn(24, 700, cp="C_peer", direction="credit", origin=False),
         ]
         assert round_trip(off_amount) is None
+
+
+class TestCapHit:
+    def test_fires_on_amount_exactly_at_cap(self):
+        window = [
+            txn(5, 10_000_000, cp="C_mule", txn_type="TRANSFER",
+                before=25_000_000, after=15_000_000, txn_id=31)
+        ]
+        flag = cap_hit(window)
+        assert flag is not None
+        assert flag.rule_name == "cap_hit"
+        assert flag.severity == "high"
+        assert flag.txn_id == 31
+        assert "exactly at the system transfer limit" in flag.rationale
+        assert "10,000,000.00" in flag.rationale
+
+    def test_silent_near_cap_or_on_inbound_amounts(self):
+        near = [txn(5, 9_999_999.99, txn_type="TRANSFER")]
+        assert cap_hit(near) is None
+        inbound = [txn(5, 10_000_000, direction="credit", origin=False)]
+        assert cap_hit(inbound) is None
 
 
 @pytest.mark.parametrize("rule", ALL_RULES, ids=lambda r: r.__name__)

@@ -12,9 +12,15 @@ N-hour windows and work unchanged on real timestamped data (bank statements).
 
 Rules never see fraud labels; evaluation joins flags back by ``txn_id``.
 Rules that describe an account's own behaviour (velocity, drain, structuring,
-dormancy_break, and the outbound leg of round_trip) only consider rows where
-the account initiated the transaction (``is_origin``), so high-traffic
-recipients such as merchants cannot trigger them via inbound noise.
+dormancy_break, cap_hit, and the outbound leg of round_trip) only consider
+rows where the account initiated the transaction (``is_origin``), so
+high-traffic recipients such as merchants cannot trigger them via inbound
+noise.
+
+Severity encodes how actionable a rule is on its own: 'high' rules are
+precise enough that the scoring layer (src/detector.py) always flags them;
+'medium'/'low' rules are corroborating signals that additionally need the
+anomaly score to clear the threshold.
 """
 from __future__ import annotations
 
@@ -125,7 +131,10 @@ def drain(window: Window) -> Optional[Flag]:
             label = t.txn_type or "Debit"
             return Flag(
                 "drain",
-                "high",
+                # 0.7% precision on the PaySim dev sample: a strong recall
+                # signal but far too noisy to auto-flag on its own, so it
+                # corroborates the anomaly score instead (src/detector.py).
+                "medium",
                 f"{label} of {t.amount:,.2f} emptied {drained:.0%} of the "
                 f"account (balance went {t.balance_before:,.2f} -> "
                 f"{t.balance_after:,.2f})",
@@ -265,7 +274,41 @@ def round_trip(window: Window) -> Optional[Flag]:
     return None
 
 
-ALL_RULES = (velocity, drain, structuring, dormancy_break, round_trip)
+# --------------------------------------------------------------------------
+# 6. cap_hit — amount exactly at a system transfer cap
+# --------------------------------------------------------------------------
+TRANSFER_CAPS = (10_000_000.0,)
+
+
+def cap_hit(
+    window: Window, caps: Sequence[float] = TRANSFER_CAPS
+) -> Optional[Flag]:
+    """An outgoing amount exactly equal to a system transfer cap.
+
+    When a drained balance exceeds the cap, the movement is truncated to
+    exactly the cap (PaySim caps at 10,000,000), so the account is *not*
+    emptied and the drain rule stays silent. Note PaySim truncates large
+    legitimate transfers too, so this is not a pure fraud signal — but on
+    the dev sample it still runs ~18x the precision of drain while
+    recovering the cap-blocked drains. The cap list is configurable per
+    deployment.
+    """
+    for t in window:
+        if not (t.is_origin and t.direction == "debit"):
+            continue
+        for cap in caps:
+            if t.amount == cap:
+                return Flag(
+                    "cap_hit",
+                    "high",
+                    f"Amount {t.amount:,.2f} is exactly at the system "
+                    f"transfer limit of {cap:,.2f}",
+                    t.txn_id,
+                )
+    return None
+
+
+ALL_RULES = (velocity, drain, structuring, dormancy_break, round_trip, cap_hit)
 
 
 def apply_rules(window: Window, rules: Sequence = ALL_RULES) -> list[Flag]:
