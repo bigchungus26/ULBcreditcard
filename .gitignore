@@ -1,0 +1,8 @@
+# Data is never committed (GitHub 100 MB limit) — re-fetch via data/get_data.py
+data/*
+!data/get_data.py
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
