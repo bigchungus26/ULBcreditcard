@@ -21,11 +21,20 @@ Features:
                         the "exactly emptied" region (~1.0) keeps resolution;
                         unknown balances contribute 0
     balance_zeroed      1.0 when the originator's balance went >0 -> 0
+    exact_full_drain    1.0 when the amount equals the prior balance to the
+                        cent (and both are positive). PaySim's takeover fraud
+                        moves the entire balance exactly; legitimate
+                        full-drains overdraw or round instead, so this corner
+                        of feature space is where fraud isolates
     dest_balance_gap    log1p(|expected dest balance - actual|); the expected
                         destination balance is old +/- amount (CASH_IN debits
                         the destination agent). 0 where not computable
                         (merchants have NaN balances; bank statements carry
                         no destination view)
+    dest_gap_ratio      that gap relative to the amount, clipped to [0, 2]:
+                        ~1.0 means the destination was never credited at all
+                        (the PaySim fraud-TRANSFER signature), ~0 means the
+                        ledger is consistent
     dest_balance_known  1.0 when both destination balances were present
     hour_of_day         ts.hour (PaySim: step % 24, epoch is midnight)
     counterparty_novel  1.0 when this is the first time the account interacts
@@ -44,13 +53,16 @@ TYPE_VOCABULARY = ("TRANSFER", "CASH_OUT", "CASH_IN", "PAYMENT", "DEBIT")
 UNKNOWN_TYPE = "UNKNOWN"
 MIN_STD = 1e-6
 DRAIN_RATIO_CLIP = 3.0
+DEST_GAP_RATIO_CLIP = 2.0
 
 FEATURE_COLUMNS = (
     "log_amount",
     "amount_z",
     "drain_ratio",
     "balance_zeroed",
+    "exact_full_drain",
     "dest_balance_gap",
+    "dest_gap_ratio",
     "dest_balance_known",
     "hour_of_day",
     "counterparty_novel",
@@ -128,6 +140,9 @@ def build_features(canonical: pd.DataFrame, baselines: Baselines) -> pd.DataFram
     balance_after = origin["balance_after"].astype(float)
     drain_ratio = (amount / np.maximum(balance_before, 1.0)).clip(0.0, DRAIN_RATIO_CLIP)
     balance_zeroed = ((balance_after == 0) & (balance_before > 0)).astype(float)
+    exact_full_drain = (
+        (amount > 0) & (balance_before > 0) & (amount == balance_before)
+    ).astype(float)
 
     if len(dest):
         dest_before = dest["balance_before"].reindex(origin.index).astype(float)
@@ -136,9 +151,10 @@ def build_features(canonical: pd.DataFrame, baselines: Baselines) -> pd.DataFram
         dest_before = pd.Series(np.nan, index=origin.index, dtype=float)
         dest_after = pd.Series(np.nan, index=origin.index, dtype=float)
     sign = np.where(type_key == "CASH_IN", -1.0, 1.0)
-    gap = ((dest_before + sign * amount) - dest_after).abs()
+    gap = ((dest_before + sign * amount) - dest_after).abs().fillna(0.0)
     dest_balance_known = (dest_before.notna() & dest_after.notna()).astype(float)
-    dest_balance_gap = np.log1p(gap.fillna(0.0))
+    dest_balance_gap = np.log1p(gap)
+    dest_gap_ratio = (gap / np.maximum(amount, 1.0)).clip(0.0, DEST_GAP_RATIO_CLIP)
 
     features = pd.DataFrame(
         {
@@ -146,7 +162,9 @@ def build_features(canonical: pd.DataFrame, baselines: Baselines) -> pd.DataFram
             "amount_z": amount_z,
             "drain_ratio": drain_ratio.fillna(0.0),
             "balance_zeroed": balance_zeroed,
+            "exact_full_drain": exact_full_drain,
             "dest_balance_gap": dest_balance_gap,
+            "dest_gap_ratio": dest_gap_ratio,
             "dest_balance_known": dest_balance_known,
             "hour_of_day": origin["ts"].dt.hour.astype(float),
             "counterparty_novel": origin["counterparty_novel"].astype(float),

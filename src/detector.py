@@ -64,9 +64,24 @@ def pick_threshold(
 class CombinedDetector:
     """IsolationForest scorer plus the severity-aware flag policy."""
 
-    def __init__(self, random_state: int = 42, contamination="auto"):
+    def __init__(
+        self,
+        random_state: int = 42,
+        contamination="auto",
+        n_estimators: int = 300,
+        max_samples: int = 131_072,
+    ):
+        # max_samples is raised far above sklearn's 256 default because the
+        # fraud signature (exact_full_drain, dest_gap_ratio ~ 1) covers only
+        # ~0.1% of rows: a 256-row subsample almost never contains one, the
+        # feature is then constant within the tree and can never be split
+        # on. Bigger subsamples let every tree resolve the rare corner.
         self.forest = IsolationForest(
-            contamination=contamination, random_state=random_state, n_jobs=-1
+            n_estimators=n_estimators,
+            max_samples=max_samples,
+            contamination=contamination,
+            random_state=random_state,
+            n_jobs=-1,
         )
         self.threshold: Optional[float] = None
 

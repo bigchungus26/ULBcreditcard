@@ -34,12 +34,16 @@ class TestBuildFeatures:
     def test_feature_semantics(self):
         canonical = ingest.from_paysim(paysim_frame())
         X = build_features(canonical, fit_baselines(canonical))
-        # txn 0: 500 sent from a 500 balance -> full drain, zeroed, and the
-        # destination was never credited (gap == amount).
+        # txn 0: 500 sent from a 500 balance -> exact full drain, zeroed, and
+        # the destination was never credited (gap == amount, ratio == 1).
         assert X.loc[0, "drain_ratio"] == pytest.approx(1.0)
         assert X.loc[0, "balance_zeroed"] == 1.0
+        assert X.loc[0, "exact_full_drain"] == 1.0
         assert X.loc[0, "dest_balance_gap"] == pytest.approx(np.log1p(500.0))
+        assert X.loc[0, "dest_gap_ratio"] == pytest.approx(1.0)
         assert X.loc[0, "type_TRANSFER"] == 1.0
+        # txn 1 overdraws nothing exactly (amount 100 from a zero balance).
+        assert X.loc[1, "exact_full_drain"] == 0.0
         # txn 1: merchant destination -> balances unknown, gap neutral.
         assert X.loc[1, "dest_balance_known"] == 0.0
         assert X.loc[1, "dest_balance_gap"] == 0.0
