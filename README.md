@@ -1,9 +1,28 @@
 # txn-anomaly
 
-Explainable transaction-anomaly detection on the PaySim synthetic
-mobile-money dataset: a layer of human-readable rules for the patterns worth
-explaining, an unsupervised IsolationForest for ranking everything else, and
-a flag policy that combines them.
+Explainable transaction-anomaly detection. Fraud review queues fail in one
+of two ways: hand-written rules catch everything and bury the analysts
+(94k flags on a 500k-transaction sample), while opaque models flag without
+explaining. This project layers the two — a normalizing ingest feeds
+plain-English rules whose every flag carries a one-line rationale with the
+actual numbers in it, an unsupervised IsolationForest scores every
+transaction, and a combined policy (high-severity rules always flag, the
+rest need the score) keeps the explanations while gating the volume. On
+PaySim's held-out test split this holds **91.2% fraud recall** with a
+**~30x smaller review queue** than rules alone, at precision **143x above
+the 0.13% base rate**.
+
+## Quickstart
+
+```bash
+pip install datasets pandas pyarrow scikit-learn pytest
+python data/get_data.py     # fetch + validate PaySim (writes data/, never committed)
+python -m src.eval          # 70/30 eval: rules vs IsolationForest vs combined
+```
+
+Also available: `pytest` (every rule has a crafted positive and a silent
+control), `python -m src.runner` (rules-only scan, writes data/flags.csv),
+and `python -m src.case_study` (qualitative run over a bank statement).
 
 ## Architecture
 
@@ -36,16 +55,6 @@ src/runner.py         rules-only scan -> data/flags.csv + per-rule stats
 src/eval.py           70/30 stratified eval: rules vs forest vs combined
 ```
 
-## Setup
-
-```bash
-pip install datasets pandas pyarrow scikit-learn pytest
-python data/get_data.py     # fetch + validate the dataset (see Data below)
-pytest                      # 25 tests: every rule has a positive + a control
-python -m src.runner        # rules-only flags over the dev sample
-python -m src.eval          # rules vs IsolationForest vs combined
-```
-
 ## Results (500k dev sample)
 
 Rules alone (full dev sample, per-transaction): the drain rule carries
@@ -64,6 +73,15 @@ Held-out 30% test split (thresholds tuned on the disjoint 70%):
 The combined policy cuts the review queue ~30x (28,487 -> 954 flags) while
 holding recall above 90%. Each flagged transaction carries its rule
 rationale(s) and anomaly score; rules explain, the forest prioritizes.
+
+*Feature-engineering hygiene:* the exact-full-drain and destination-gap
+patterns were first noticed in a data inspection that included test rows,
+so they were re-verified on the train split alone — all 431 train-split
+drain candidates with `amount == oldbalanceOrg` are fraud and zero
+legitimate rows match (gap-ratio medians: 1.0 fraud vs 0.0 legit). All
+model fitting, baseline fitting and threshold tuning touch only the train
+split; labels are used solely for threshold selection (train) and
+reporting (test).
 
 ## Dataset limitations (PaySim)
 
