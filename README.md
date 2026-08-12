@@ -15,7 +15,7 @@ the 0.13% base rate**.
 ## Quickstart
 
 ```bash
-pip install datasets pandas pyarrow scikit-learn pytest
+pip install -r requirements.txt
 python data/get_data.py     # fetch + validate PaySim (writes data/, never committed)
 python -m src.eval          # 70/30 eval: rules vs IsolationForest vs combined
 ```
